@@ -1,6 +1,7 @@
 name: Linux Client Packages
 
 # Packages the Linux Wayland client (opaldesk-linux) into the three common
+# distribution formats (deb, rpm, AppImage). Runs on the contributor fork
 # formats: .deb, .rpm and AppImage.
 #
 # The workspace links ffmpeg-sys-next "8", which needs FFmpeg 8 headers; no
