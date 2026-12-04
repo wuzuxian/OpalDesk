@@ -98,6 +98,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      APP_ID: io.github.lengsukq.opaldesk.linux
+      BIN_NAME: opaldesk-linux
     defaults:
       run:
         shell: bash
