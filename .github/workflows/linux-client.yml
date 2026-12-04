@@ -56,8 +56,17 @@ jobs:
       # BtbN shared build ships include/ + lib/ (+ pkgconfig) consumable via FFMPEG_DIR.
       - name: Provide FFmpeg 8 dev prefix
         run: |
-          curl -fsSL -o /tmp/ffmpeg8.tar.xz \
-            https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-n8.0-latest-linux64-gpl-shared-8.0.tar.xz
+          # BtbN retires old minor builds (8.0 vanished; 8.1 is current), so
+          # probe candidates in order instead of pinning one asset name.
+          base="https://github.com/BtbN/FFmpeg-Builds/releases/latest/download"
+          for name in ffmpeg-n8.1-latest-linux64-gpl-shared-8.1 \
+                      ffmpeg-n8.0-latest-linux64-gpl-shared-8.0; do
+            if curl -fsSL -o /tmp/ffmpeg8.tar.xz "${base}/${name}.tar.xz"; then
+              echo "downloaded: ${name}"
+              break
+            fi
+          done
+          test -s /tmp/ffmpeg8.tar.xz || { echo "no FFmpeg 8 shared build found"; exit 1; }
           mkdir -p "$HOME/.ffmpeg8"
           tar -xJf /tmp/ffmpeg8.tar.xz -C "$HOME/.ffmpeg8" --strip-components=1
           echo "FFMPEG_DIR=$HOME/.ffmpeg8" >> "$GITHUB_ENV"
@@ -115,8 +124,17 @@ jobs:
       # consumable via FFMPEG_DIR, and its .so files are bundled below.
       - name: Provide FFmpeg 8 dev prefix
         run: |
-          curl -fsSL -o /tmp/ffmpeg8.tar.xz \
-            https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-n8.0-latest-linux64-gpl-shared-8.0.tar.xz
+          # BtbN retires old minor builds (8.0 vanished; 8.1 is current), so
+          # probe candidates in order instead of pinning one asset name.
+          base="https://github.com/BtbN/FFmpeg-Builds/releases/latest/download"
+          for name in ffmpeg-n8.1-latest-linux64-gpl-shared-8.1 \
+                      ffmpeg-n8.0-latest-linux64-gpl-shared-8.0; do
+            if curl -fsSL -o /tmp/ffmpeg8.tar.xz "${base}/${name}.tar.xz"; then
+              echo "downloaded: ${name}"
+              break
+            fi
+          done
+          test -s /tmp/ffmpeg8.tar.xz || { echo "no FFmpeg 8 shared build found"; exit 1; }
           mkdir -p "$HOME/.ffmpeg8"
           tar -xJf /tmp/ffmpeg8.tar.xz -C "$HOME/.ffmpeg8" --strip-components=1
           echo "FFMPEG_DIR=$HOME/.ffmpeg8" >> "$GITHUB_ENV"
