@@ -178,12 +178,17 @@ jobs:
           echo "package version: ${VER}"
 
       - name: Smoke test (--version)
-        run: "./target/release/${BIN_NAME} --version"
+        run: |
+          # The un-packaged binary links the bundled-to-be FFmpeg 8 libs,
+          # which are not in the system loader path yet.
+          export LD_LIBRARY_PATH="${HOME}/.ffmpeg8/lib:${LD_LIBRARY_PATH:-}"
+          "./target/release/${BIN_NAME}" --version
 
       # Collect every non-system shared library the binary resolves (the
       # bundled FFmpeg 8 set) into a flat staging dir reused by deb/rpm.
       - name: Stage bundled shared libraries
         run: |
+          export LD_LIBRARY_PATH="${HOME}/.ffmpeg8/lib:${LD_LIBRARY_PATH:-}"
           mkdir -p /tmp/bundled-libs
           ldd "target/release/${BIN_NAME}" \
             | awk '$3 ~ /^\// {print $3}' \
