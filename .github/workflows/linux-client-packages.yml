@@ -1,0 +1,311 @@
+name: Linux Client Packages
+
+# Packages the Linux Wayland client (opaldesk-linux) into the three common
+# formats: .deb, .rpm and AppImage.
+#
+# The workspace links ffmpeg-sys-next "8", which needs FFmpeg 8 headers; no
+# stable distro ships FFmpeg 8 runtime libs yet (Ubuntu 24.04 apt has 6.1).
+# The deb/rpm therefore bundle the BtbN FFmpeg 8 shared libraries into
+# /usr/lib/opaldesk/ and point the binary's rpath there, so the packages do
+# not depend on distro ffmpeg packages at all. The AppImage bundles them
+# automatically via linuxdeploy.
+#
+# Triggers: workflow_dispatch, pull_request (artifacts only) and v* tags
+# (artifacts attached to a draft GitHub release).
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - master
+    paths:
+      - 'linux/**'
+      - '.github/workflows/linux-client-packages.yml'
+
+# Least-privilege default; the package job overrides contents:write for the
+# draft-release step on tag builds.
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-client-packages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  APP_ID: io.github.lengsukq.opaldesk.linux
+  BIN_NAME: opaldesk-linux
+
+jobs:
+  package:
+    name: Build deb / rpm / AppImage
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: linux/OpalDeskLinux
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            libclang-dev \
+            clang \
+            pkg-config \
+            patchelf \
+            rpm \
+            file \
+            jq
+
+      # ffmpeg-sys-next "8" needs FFmpeg 8 headers; ubuntu-24.04 apt only
+      # ships 6.1. BtbN shared build ships include/ + lib/ (+ pkgconfig)
+      # consumable via FFMPEG_DIR, and its .so files are bundled below.
+      - name: Provide FFmpeg 8 dev prefix
+        run: |
+          curl -fsSL -o /tmp/ffmpeg8.tar.xz \
+            https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-n8.0-latest-linux64-gpl-shared-8.0.tar.xz
+          mkdir -p "$HOME/.ffmpeg8"
+          tar -xJf /tmp/ffmpeg8.tar.xz -C "$HOME/.ffmpeg8" --strip-components=1
+          echo "FFMPEG_DIR=$HOME/.ffmpeg8" >> "$GITHUB_ENV"
+
+      # bindgen cannot resolve glibc's `#include_next <limits.h>` without
+      # gcc's header dir (same workaround as linux-client.yml; the local
+      # equivalent is scripts/bindgen-env.sh).
+      - name: Export bindgen gcc include path
+        run: echo "BINDGEN_EXTRA_CLANG_ARGS=-I/usr/include/x86_64-linux-gnu -I/usr/lib/gcc/x86_64-linux-gnu/$(gcc -dumpversion)/include" >> "$GITHUB_ENV"
+
+      - name: Show toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: cargo build --release
+        run: cargo build --release
+
+      - name: Strip binary
+        run: |
+          strip "target/release/${BIN_NAME}"
+          file "target/release/${BIN_NAME}"
+
+      - name: Resolve package version
+        run: |
+          # Tag builds use the tag (v1.2.3 -> 1.2.3); otherwise the Cargo
+          # package version.
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "opaldesk-linux") | .version')"
+          fi
+          # dpkg/rpm versions must not contain '-'.
+          VER="${VER//-/.}"
+          echo "PKG_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "package version: ${VER}"
+
+      - name: Smoke test (--version)
+        run: "./target/release/${BIN_NAME} --version"
+
+      # Collect every non-system shared library the binary resolves (the
+      # bundled FFmpeg 8 set) into a flat staging dir reused by deb/rpm.
+      - name: Stage bundled shared libraries
+        run: |
+          mkdir -p /tmp/bundled-libs
+          ldd "target/release/${BIN_NAME}" \
+            | awk '$3 ~ /^\// {print $3}' \
+            | while read -r lib; do
+                case "$lib" in
+                  "${HOME}/.ffmpeg8/"*) cp -L "$lib" /tmp/bundled-libs/ ;;
+                esac
+              done
+          count=$(ls /tmp/bundled-libs | wc -l)
+          echo "bundled FFmpeg libraries: ${count}"
+          ls -la /tmp/bundled-libs
+          test "${count}" -ge 3
+
+      - name: Install desktop entry & icon assets
+        run: |
+          mkdir -p /tmp/assets/applications "/tmp/assets/icons/hicolor/512x512/apps"
+          cat > "/tmp/assets/applications/${APP_ID}.desktop" <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=OpalDesk
+          Comment=OpalDesk Linux Wayland client (run: opaldesk-linux connect <HOST>)
+          Exec=${BIN_NAME}
+          Icon=${APP_ID}
+          Terminal=true
+          Categories=Network;Utility;
+          EOF
+          # 512x512 RGBA app icon (same asset the Windows/macOS shells use).
+          cp "${GITHUB_WORKSPACE}/windows/src-tauri/icons/icon.png" \
+             "/tmp/assets/icons/hicolor/512x512/apps/${APP_ID}.png"
+
+      - name: Build .deb
+        run: |
+          pkg="/tmp/deb/${BIN_NAME}/${PKG_VERSION}-1"
+          mkdir -p "${pkg}/DEBIAN" \
+                   "${pkg}/usr/bin" \
+                   "${pkg}/usr/lib/${BIN_NAME}" \
+                   "${pkg}/usr/share/applications" \
+                   "/tmp/deb-tree/usr/share/icons/hicolor/512x512/apps"
+          install -m755 "target/release/${BIN_NAME}" "${pkg}/usr/bin/${BIN_NAME}"
+          cp /tmp/bundled-libs/*.so* "${pkg}/usr/lib/${BIN_NAME}/"
+          # Absolute rpath: /usr/bin binary finds the bundled FFmpeg set
+          # without touching the system loader search order.
+          patchelf --set-rpath "/usr/lib/${BIN_NAME}" "${pkg}/usr/bin/${BIN_NAME}"
+          cp "/tmp/assets/applications/${APP_ID}.desktop" "${pkg}/usr/share/applications/"
+          mkdir -p "${pkg}/usr/share/icons/hicolor/512x512/apps"
+          cp "/tmp/assets/icons/hicolor/512x512/apps/${APP_ID}.png" "${pkg}/usr/share/icons/hicolor/512x512/apps/"
+          cat > "${pkg}/DEBIAN/control" <<EOF
+          Package: ${BIN_NAME}
+          Version: ${PKG_VERSION}-1
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6, libasound2 | libasound2t64, libxkbcommon0, libwayland-client0, libx11-6, libxcb1, libva2, libvdpau1, zlib1g, liblzma5, libbz2-1.0
+          Installed-Size: $(du -sk "${pkg}/usr" | cut -f1)
+          Maintainer: ExtBridge Contributors <noreply@github.com>
+          Homepage: https://github.com/lengsukq/OpalDesk
+          Description: OpalDesk Linux Wayland client
+           Native Linux Wayland client for OpalDesk: mirrors the OpalDesk phone
+           desktop into a native window with keyboard, mouse, touch, IME,
+           clipboard sync and file drag-in/out over TLS (TOFU) with an optional
+           UDP/FEC media upgrade. FFmpeg 8 runtime libraries are bundled under
+           /usr/lib/${BIN_NAME}.
+          EOF
+          mkdir -p dist
+          dpkg-deb --build --root-owner-group "${pkg}" "dist/${BIN_NAME}_${PKG_VERSION}-1_amd64.deb"
+          dpkg-deb --info "dist/${BIN_NAME}_${PKG_VERSION}-1_amd64.deb"
+          dpkg-deb --contents "dist/${BIN_NAME}_${PKG_VERSION}-1_amd64.deb"
+
+      - name: Build .rpm
+        run: |
+          mkdir -p /tmp/rpm-stage
+          cp "target/release/${BIN_NAME}" /tmp/rpm-stage/
+          cat > /tmp/rpm-stage/opaldesk-linux.spec <<EOF
+          Name:           ${BIN_NAME}
+          Version:        ${PKG_VERSION}
+          Release:        1%{?dist}
+          Summary:        OpalDesk Linux Wayland client
+          License:        MIT
+          URL:            https://github.com/lengsukq/OpalDesk
+          Source0:        ${BIN_NAME}
+          Source1:        ${APP_ID}.desktop
+          Source2:        ${APP_ID}.png
+          BuildArch:      x86_64
+          AutoReqProv:    no
+          Requires:       glibc >= 2.35, libstdc++, alsa-lib, libxkbcommon, wayland, libX11, libxcb, libva, libvdpau, xz-libs, bzip2-libs, zlib
+          %description
+          Native Linux Wayland client for OpalDesk: mirrors the OpalDesk phone
+          desktop into a native window with keyboard, mouse, touch, IME,
+          clipboard sync and file drag-in/out over TLS (TOFU) with an optional
+          UDP/FEC media upgrade. FFmpeg 8 runtime libraries are bundled under
+          /usr/lib/${BIN_NAME}.
+          %install
+          mkdir -p %{buildroot}/usr/bin %{buildroot}/usr/lib/${BIN_NAME}
+          mkdir -p %{buildroot}/usr/share/applications
+          mkdir -p %{buildroot}/usr/share/icons/hicolor/512x512/apps
+          install -m755 %{SOURCE0} %{buildroot}/usr/bin/${BIN_NAME}
+          cp /tmp/bundled-libs/*.so* %{buildroot}/usr/lib/${BIN_NAME}/
+          patchelf --set-rpath "/usr/lib/${BIN_NAME}" %{buildroot}/usr/bin/${BIN_NAME}
+          install -m644 %{SOURCE1} %{buildroot}/usr/share/applications/${APP_ID}.desktop
+          install -m644 %{SOURCE2} %{buildroot}/usr/share/icons/hicolor/512x512/apps/${APP_ID}.png
+          %files
+          /usr/bin/${BIN_NAME}
+          /usr/lib/${BIN_NAME}
+          /usr/share/applications/${APP_ID}.desktop
+          /usr/share/icons/hicolor/512x512/apps/${APP_ID}.png
+          EOF
+          cp "/tmp/assets/applications/${APP_ID}.desktop" /tmp/rpm-stage/
+          cp "/tmp/assets/icons/hicolor/512x512/apps/${APP_ID}.png" /tmp/rpm-stage/
+          rpmbuild -bb \
+            --define "_sourcedir /tmp/rpm-stage" \
+            --define "_rpmdir ${PWD}/dist" \
+            --define "_buildrootdir /tmp/rpm-build" \
+            --define "_specdir /tmp/rpm-stage" \
+            --define "_srcrpmdir ${PWD}/dist" \
+            /tmp/rpm-stage/opaldesk-linux.spec
+          rpm_path=$(find dist -name '*.rpm' | head -1)
+          test -n "${rpm_path}"
+          rpm -qpl "${rpm_path}"
+
+      - name: Build AppImage
+        run: |
+          # Rolling 'continuous' release assets (AppImage tooling does not do
+          # stable versioned releases); both run with
+          # --appimage-extract-and-run because CI runners lack libfuse.
+          mkdir -p /tmp/appimage-tools/bin
+          curl -fsSL -o /tmp/appimage-tools/linuxdeploy-x86_64.AppImage \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          curl -fsSL -o /tmp/appimage-tools/appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimage-tools/*.AppImage
+          # Shim wrappers so linuxdeploy's internal appimagetool call also
+          # works without FUSE.
+          for tool in linuxdeploy appimagetool; do
+            printf '#!/bin/sh\nexec /tmp/appimage-tools/%s-x86_64.AppImage --appimage-extract-and-run "$@"\n' "${tool}" \
+              > "/tmp/appimage-tools/bin/${tool}"
+            chmod +x "/tmp/appimage-tools/bin/${tool}"
+          done
+          export PATH="/tmp/appimage-tools/bin:${PATH}"
+
+          appdir=/tmp/appdir
+          rm -rf "${appdir}"
+          mkdir -p "${appdir}/usr/bin" \
+                   "${appdir}/usr/share/applications" \
+                   "${appdir}/usr/share/icons/hicolor/512x512/apps"
+          install -m755 "target/release/${BIN_NAME}" "${appdir}/usr/bin/${BIN_NAME}"
+          cp "/tmp/assets/applications/${APP_ID}.desktop" "${appdir}/usr/share/applications/"
+          cp "/tmp/assets/icons/hicolor/512x512/apps/${APP_ID}.png" "${appdir}/usr/share/icons/hicolor/512x512/apps/"
+          # LD_LIBRARY_PATH lets ldd resolve the FFmpeg 8 libs so linuxdeploy
+          # bundles them into the AppImage.
+          export LD_LIBRARY_PATH="${HOME}/.ffmpeg8/lib:${LD_LIBRARY_PATH:-}"
+          linuxdeploy \
+            --appdir "${appdir}" \
+            --executable "${appdir}/usr/bin/${BIN_NAME}" \
+            --desktop-file "${appdir}/usr/share/applications/${APP_ID}.desktop" \
+            --icon-file "${appdir}/usr/share/icons/hicolor/512x512/apps/${APP_ID}.png" \
+            --output appimage
+          mkdir -p dist
+          appimage=$(find . -maxdepth 2 -name '*.AppImage' | head -1)
+          test -n "${appimage}"
+          mv "${appimage}" "dist/OpalDesk-${PKG_VERSION}-x86_64.AppImage"
+          # Headless smoke test of the packaged artifact.
+          "dist/OpalDesk-${PKG_VERSION}-x86_64.AppImage" --appimage-extract-and-run --version
+
+      - name: List packages
+        run: ls -la dist/
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: opaldesk-linux-packages
+          path: linux/OpalDeskLinux/dist/*
+          if-no-files-found: error
+
+      - name: Attach to draft release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --draft \
+            --generate-notes \
+            --title "OpalDesk Linux Client ${GITHUB_REF_NAME}" \
+            || true  # existing draft release: only upload below
+          gh release upload "${GITHUB_REF_NAME}" \
+            "${BIN_NAME}_${PKG_VERSION}-1_amd64.deb" \
+            "${BIN_NAME}-${PKG_VERSION}-1.x86_64.rpm" \
+            "OpalDesk-${PKG_VERSION}-x86_64.AppImage" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber
